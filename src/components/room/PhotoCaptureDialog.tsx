@@ -269,12 +269,12 @@ export const PhotoCaptureDialog = ({
                 {isProcessing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    Processing...
+                    Generating 3D Model...
                   </>
                 ) : (
                   <>
                     <Wand2 className="w-4 h-4" />
-                    Add to Library
+                    Generate 3D Model
                   </>
                 )}
               </Button>

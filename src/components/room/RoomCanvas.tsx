@@ -1,6 +1,8 @@
-import { useRef, useState, useCallback, DragEvent } from 'react';
+import { useRef, useState, useMemo, Suspense, useEffect } from 'react';
+import { Canvas, useThree, ThreeEvent } from '@react-three/fiber';
+import { OrbitControls, Grid, useTexture, Html, useCursor } from '@react-three/drei';
 import { PlacedFurniture, RoomSettings, FurnitureItem } from '@/types/furniture';
-import { cn } from '@/lib/utils';
+import * as THREE from 'three';
 
 interface RoomCanvasProps {
   roomSettings: RoomSettings;
@@ -11,185 +13,262 @@ interface RoomCanvasProps {
   onAddFurniture: (item: FurnitureItem, x: number, y: number) => void;
 }
 
-export const RoomCanvas = ({
-  roomSettings,
-  placedFurniture,
-  selectedFurniture,
-  onSelectFurniture,
-  onMoveFurniture,
-  onAddFurniture,
-}: RoomCanvasProps) => {
-  const canvasRef = useRef<HTMLDivElement>(null);
-  const [draggingFurniture, setDraggingFurniture] = useState<string | null>(null);
-  const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+// Textured Box for Photo Furniture
+const TexturedFurniture = ({ 
+  item, 
+  isSelected, 
+  onClick, 
+  onPointerDown 
+}: { 
+  item: PlacedFurniture; 
+  isSelected: boolean; 
+  onClick: (e: ThreeEvent<MouseEvent>) => void;
+  onPointerDown: (e: ThreeEvent<MouseEvent>) => void;
+}) => {
+  // Load texture if imageUrl exists
+  const texture = useTexture(item.imageUrl || '');
+  
+  // Basic dimensions mapping
+  // width -> x, height (depth) -> z.
+  // We'll give it a standard vertical height (y) since it's missing in 2D data
+  const verticalHeight = 80; // cm
 
-  const handleCanvasClick = (e: React.MouseEvent) => {
-    if (e.target === canvasRef.current) {
-      onSelectFurniture(null);
+  return (
+    <mesh
+      position={[item.x, verticalHeight / 2, item.y]}
+      rotation={[0, -item.rotation * (Math.PI / 180), 0]}
+      onClick={onClick}
+      onPointerDown={onPointerDown}
+      castShadow
+      receiveShadow
+    >
+      <boxGeometry args={[item.width, verticalHeight, item.height]} />
+      <meshStandardMaterial 
+        map={texture} 
+        color={isSelected ? '#ffcccc' : 'white'} // Tint if selected
+      />
+      {isSelected && (
+        <lineSegments>
+          <edgesGeometry args={[new THREE.BoxGeometry(item.width, verticalHeight, item.height)]} />
+          <lineBasicMaterial color="red" linewidth={2} />
+        </lineSegments>
+      )}
+    </mesh>
+  );
+};
+
+// Standard Colored Box for Library Furniture
+const StandardFurniture = ({ 
+  item, 
+  isSelected, 
+  onClick, 
+  onPointerDown 
+}: { 
+  item: PlacedFurniture; 
+  isSelected: boolean; 
+  onClick: (e: ThreeEvent<MouseEvent>) => void;
+  onPointerDown: (e: ThreeEvent<MouseEvent>) => void;
+}) => {
+  const [hovered, setHover] = useState(false);
+  useCursor(hovered);
+
+  const verticalHeight = item.type === 'table' ? 75 : 
+                         item.type === 'chair' ? 90 : 
+                         item.type === 'bed' ? 50 : 100;
+
+  return (
+    <group
+      position={[item.x, verticalHeight / 2, item.y]}
+      rotation={[0, -item.rotation * (Math.PI / 180), 0]}
+      onClick={onClick}
+      onPointerDown={onPointerDown}
+      onPointerOver={() => setHover(true)}
+      onPointerOut={() => setHover(false)}
+    >
+      <mesh castShadow receiveShadow>
+        <boxGeometry args={[item.width, verticalHeight, item.height]} />
+        <meshStandardMaterial 
+          color={isSelected ? '#4f46e5' : item.color} 
+          metalness={0.1}
+          roughness={0.8}
+        />
+      </mesh>
+      
+      {/* Label */}
+      {hovered && (
+        <Html position={[0, verticalHeight/2 + 10, 0]} center>
+          <div className="bg-black/80 text-white px-2 py-1 rounded text-xs whitespace-nowrap">
+            {item.name}
+          </div>
+        </Html>
+      )}
+
+      {isSelected && (
+         <mesh position={[0, 0, 0]}>
+            <boxGeometry args={[item.width + 2, verticalHeight + 2, item.height + 2]} />
+            <meshBasicMaterial color="#ef4444" wireframe />
+         </mesh>
+      )}
+    </group>
+  );
+};
+
+// Main Scene Component to handle Dragging Logic
+const Scene = ({ 
+  roomSettings, 
+  placedFurniture, 
+  selectedFurniture, 
+  onSelectFurniture, 
+  onMoveFurniture,
+  dropHandlerRef
+}: RoomCanvasProps & { dropHandlerRef: React.MutableRefObject<((e: DragEvent, bounds: DOMRect) => any) | null> }) => {
+  const { camera, raycaster, gl } = useThree();
+  const planeRef = useRef<THREE.Mesh>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+
+  // Assign drop handler to ref
+  const dropHandler = (e: DragEvent, bounds: DOMRect) => {
+      const x = e.clientX - bounds.left;
+      const y = e.clientY - bounds.top;
+      
+      // Normalize to -1 to 1
+      const ndcX = (x / bounds.width) * 2 - 1;
+      const ndcY = -(y / bounds.height) * 2 + 1;
+
+      raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+      const intersects = raycaster.intersectObjects([planeRef.current!]);
+
+      if (intersects.length > 0) {
+        const point = intersects[0].point;
+        // Snap to grid
+        const snappedX = Math.round(point.x / roomSettings.gridSize) * roomSettings.gridSize;
+        const snappedZ = Math.round(point.z / roomSettings.gridSize) * roomSettings.gridSize;
+        
+        // Parse data
+        try {
+          const data = e.dataTransfer?.getData('furniture');
+          if (data) {
+             return { x: snappedX, z: snappedZ, data: JSON.parse(data) };
+          }
+        } catch(err) { console.error(err) }
+      }
+      return null;
+  };
+
+  // Update ref whenever dependencies change
+  useEffect(() => {
+    dropHandlerRef.current = dropHandler;
+  }, [camera, raycaster, roomSettings]);
+
+  const handlePointerDown = (e: ThreeEvent<MouseEvent>, id: string) => {
+    e.stopPropagation();
+    onSelectFurniture(id);
+    setDraggingId(id);
+  };
+
+  const handlePlanePointerMove = (e: ThreeEvent<MouseEvent>) => {
+    if (draggingId) {
+      const point = e.point;
+      const snappedX = Math.round(point.x / roomSettings.gridSize) * roomSettings.gridSize;
+      const snappedZ = Math.round(point.z / roomSettings.gridSize) * roomSettings.gridSize;
+      onMoveFurniture(draggingId, snappedX, snappedZ);
     }
   };
 
-  const handleFurnitureMouseDown = (
-    e: React.MouseEvent,
-    furniture: PlacedFurniture
-  ) => {
-    e.stopPropagation();
-    onSelectFurniture(furniture.instanceId);
-    setDraggingFurniture(furniture.instanceId);
-    
-    const rect = (e.target as HTMLElement).getBoundingClientRect();
-    setDragOffset({
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    });
-  };
-
-  const handleMouseMove = useCallback(
-    (e: React.MouseEvent) => {
-      if (!draggingFurniture || !canvasRef.current) return;
-
-      const rect = canvasRef.current.getBoundingClientRect();
-      const x = e.clientX - rect.left - dragOffset.x;
-      const y = e.clientY - rect.top - dragOffset.y;
-
-      const snappedX = roomSettings.showGrid
-        ? Math.round(x / roomSettings.gridSize) * roomSettings.gridSize
-        : x;
-      const snappedY = roomSettings.showGrid
-        ? Math.round(y / roomSettings.gridSize) * roomSettings.gridSize
-        : y;
-
-      onMoveFurniture(draggingFurniture, snappedX, snappedY);
-    },
-    [draggingFurniture, dragOffset, roomSettings, onMoveFurniture]
-  );
-
-  const handleMouseUp = () => {
-    setDraggingFurniture(null);
-  };
-
-  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const data = e.dataTransfer.getData('furniture');
-    if (!data || !canvasRef.current) return;
-
-    const item: FurnitureItem = JSON.parse(data);
-    const rect = canvasRef.current.getBoundingClientRect();
-    const x = e.clientX - rect.left - item.width / 2;
-    const y = e.clientY - rect.top - item.height / 2;
-
-    const snappedX = roomSettings.showGrid
-      ? Math.round(x / roomSettings.gridSize) * roomSettings.gridSize
-      : x;
-    const snappedY = roomSettings.showGrid
-      ? Math.round(y / roomSettings.gridSize) * roomSettings.gridSize
-      : y;
-
-    onAddFurniture(item, snappedX, snappedY);
-  };
-
-  const getGridPattern = () => {
-    if (!roomSettings.showGrid) return undefined;
-    const size = roomSettings.gridSize;
-    return `repeating-linear-gradient(
-      0deg,
-      transparent,
-      transparent ${size - 1}px,
-      hsl(var(--border) / 0.3) ${size - 1}px,
-      hsl(var(--border) / 0.3) ${size}px
-    ),
-    repeating-linear-gradient(
-      90deg,
-      transparent,
-      transparent ${size - 1}px,
-      hsl(var(--border) / 0.3) ${size - 1}px,
-      hsl(var(--border) / 0.3) ${size}px
-    )`;
+  const handlePointerUp = () => {
+    setDraggingId(null);
   };
 
   return (
-    <div className="flex-1 overflow-auto p-6">
-      <div className="flex items-center justify-center min-h-full">
-        <div
-          ref={canvasRef}
-          className="relative bg-card border-2 border-border rounded-lg shadow-lg cursor-crosshair"
-          style={{
-            width: roomSettings.width,
-            height: roomSettings.height,
-            backgroundImage: getGridPattern(),
-          }}
-          onClick={handleCanvasClick}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
-          onDragOver={handleDragOver}
-          onDrop={handleDrop}
-        >
-          {/* Room walls indicator */}
-          <div className="absolute inset-0 border-4 border-secondary/30 rounded-lg pointer-events-none" />
-          
-          {placedFurniture.map((furniture) => {
-            const isRotated = furniture.rotation === 90 || furniture.rotation === 270;
-            const displayWidth = isRotated ? furniture.height : furniture.width;
-            const displayHeight = isRotated ? furniture.width : furniture.height;
+    <>
+      <ambientLight intensity={0.7} />
+      <directionalLight position={[50, 100, 50]} intensity={1} castShadow />
+      
+      <Grid 
+        args={[roomSettings.width, roomSettings.height]} 
+        cellSize={roomSettings.gridSize} 
+        cellThickness={1}
+        cellColor="#6f6f6f"
+        sectionSize={roomSettings.gridSize * 5}
+        sectionThickness={1.5}
+        sectionColor="#9d4b4b"
+        fadeDistance={5000}
+        infiniteGrid
+      />
+      
+      {/* Invisible Plane for Dragging */}
+      <mesh 
+        ref={planeRef}
+        rotation={[-Math.PI / 2, 0, 0]} 
+        position={[0, -0.1, 0]} 
+        onPointerMove={handlePlanePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerUp}
+      >
+        <planeGeometry args={[10000, 10000]} />
+        <meshBasicMaterial visible={false} />
+      </mesh>
 
-            return (
-              <div
-                key={furniture.instanceId}
-                className={cn(
-                  'absolute cursor-move transition-shadow rounded-sm flex items-center justify-center',
-                  selectedFurniture === furniture.instanceId
-                    ? 'ring-2 ring-primary ring-offset-2 shadow-xl z-10'
-                    : 'hover:ring-1 hover:ring-primary/50 shadow-md'
-                )}
-                style={{
-                  left: furniture.x,
-                  top: furniture.y,
-                  width: displayWidth,
-                  height: displayHeight,
-                  backgroundColor: furniture.color,
-                  transform: `rotate(${furniture.rotation}deg)`,
-                  transformOrigin: 'center center',
-                }}
-                onMouseDown={(e) => handleFurnitureMouseDown(e, furniture)}
-              >
-                {furniture.imageUrl ? (
-                  <img
-                    src={furniture.imageUrl}
-                    alt={furniture.name}
-                    className="w-full h-full object-cover rounded-sm"
-                    style={{ transform: `rotate(-${furniture.rotation}deg)` }}
-                  />
-                ) : (
-                  <span
-                    className="text-xs font-medium text-center px-1 truncate"
-                    style={{ 
-                      color: 'rgba(255,255,255,0.9)',
-                      transform: `rotate(-${furniture.rotation}deg)`,
-                      maxWidth: '100%',
-                    }}
-                  >
-                    {furniture.name}
-                  </span>
-                )}
-              </div>
-            );
-          })}
-
-          {/* Empty state */}
-          {placedFurniture.length === 0 && (
-            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <p className="text-muted-foreground text-sm">
-                Drag furniture here to start designing
-              </p>
-            </div>
+      {/* Furniture */}
+      {placedFurniture.map((furniture) => (
+        <Suspense key={furniture.instanceId} fallback={null}>
+          {furniture.imageUrl ? (
+            <TexturedFurniture
+              item={furniture}
+              isSelected={selectedFurniture === furniture.instanceId}
+              onClick={(e) => { e.stopPropagation(); onSelectFurniture(furniture.instanceId); }}
+              onPointerDown={(e) => handlePointerDown(e, furniture.instanceId)}
+            />
+          ) : (
+            <StandardFurniture
+              item={furniture}
+              isSelected={selectedFurniture === furniture.instanceId}
+              onClick={(e) => { e.stopPropagation(); onSelectFurniture(furniture.instanceId); }}
+              onPointerDown={(e) => handlePointerDown(e, furniture.instanceId)}
+            />
           )}
-        </div>
-      </div>
+        </Suspense>
+      ))}
+
+      <OrbitControls makeDefault minPolarAngle={0} maxPolarAngle={Math.PI / 2} />
+    </>
+  );
+};
+
+export const RoomCanvas = (props: RoomCanvasProps) => {
+  const dropHandlerRef = useRef<((e: any, bounds: DOMRect) => any) | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (dropHandlerRef.current && containerRef.current) {
+       const bounds = containerRef.current.getBoundingClientRect();
+       const result = dropHandlerRef.current(e.nativeEvent, bounds);
+       if (result) {
+         props.onAddFurniture(result.data, result.x, result.z);
+       }
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+  };
+
+  return (
+    <div 
+      ref={containerRef}
+      className="flex-1 overflow-hidden relative bg-gradient-to-br from-slate-50 to-slate-200"
+      onDrop={handleDrop}
+      onDragOver={handleDragOver}
+    >
+       <Canvas shadows camera={{ position: [0, 500, 500], fov: 45 }}>
+          <Scene {...props} dropHandlerRef={dropHandlerRef} />
+       </Canvas>
+       
+       <div className="absolute top-4 right-4 bg-white/80 p-2 rounded shadow text-xs pointer-events-none">
+          <p>Left Click + Drag: Move Objects</p>
+          <p>Right Click / One Finger: Rotate Camera</p>
+       </div>
     </div>
   );
 };
